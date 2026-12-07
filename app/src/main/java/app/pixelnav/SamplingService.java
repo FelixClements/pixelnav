@@ -217,6 +217,7 @@ public final class SamplingService extends Binder {
      */
     private synchronized void scheduleBurstLocked() {
         cancelBurstLocked();
+        lastSent = -1f; // Never let stale passive dedup hide a real screen state change
         if (cachedCaptureArgs == null || clientCallback == null) {
             return;
         }
@@ -325,7 +326,9 @@ public final class SamplingService extends Binder {
     private void dispatchLuma(float medianLuma, boolean isFastCap) {
         IBinder cb;
         synchronized (this) {
-            if (Math.abs(medianLuma - lastSent) < 0.02f) {
+            // Only deduplicate passive 60Hz CompositionSamplingListener callbacks; always deliver
+            // active fastCap burst samples so the client can never get stuck out of sync after a hint.
+            if (!isFastCap && Math.abs(medianLuma - lastSent) < 0.02f) {
                 return;
             }
             lastSent = medianLuma;

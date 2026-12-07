@@ -46,6 +46,16 @@ public class NavService extends AccessibilityService {
     private boolean screenOn = true;
     /** Learned per-(package, nightMode) light/dark icon tint for 0ms instant switching on app changes. */
     private final java.util.Map<String, Boolean> darkCache = new java.util.HashMap<>();
+    /** Guarantees NavBar always reconciles with the latest real pixel luma after any transition guard. */
+    private final Runnable reconcileTintRunnable = () -> {
+        appliedHintForVisual = false;
+        if (navBar != null && sampler != null) {
+            float luma = sampler.lastLuma();
+            if (luma >= 0f) {
+                navBar.onLuma(luma);
+            }
+        }
+    };
     private final Runnable commitCacheRunnable = () -> {
         if (navBar == null) {
             return;
@@ -88,8 +98,17 @@ public class NavService extends AccessibilityService {
                 }
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 screenOn = true;
+                appliedHintForVisual = false;
                 applyState();
-                main.postDelayed(NavService.this::applyState, 250);
+                if (sampler != null) {
+                    sampler.onScreenMayHaveChanged();
+                }
+                main.postDelayed(() -> {
+                    applyState();
+                    if (sampler != null) {
+                        sampler.onScreenMayHaveChanged();
+                    }
+                }, 250);
             }
         }
     };
@@ -116,11 +135,14 @@ public class NavService extends AccessibilityService {
             }
             long sinceChange = SystemClock.uptimeMillis() - lastVisualChangeMs;
             // When we already applied a known cached tint for the destination app, ignore samples
-            // during the 0.5x window transition (~160ms) so the outgoing app doesn't bounce the tint.
-            // For uncached apps / OS overlays / Back taps (appliedHintForVisual == false), apply immediately!
+            // during the 0.5x window transition (~160ms) so the outgoing app doesn't bounce the tint,
+            // and schedule a guaranteed reconcile right after so tint can NEVER get stuck.
             if (appliedHintForVisual && sinceChange < 160) {
+                main.removeCallbacks(reconcileTintRunnable);
+                main.postDelayed(reconcileTintRunnable, Math.max(10L, 165L - sinceChange));
                 return;
             }
+            main.removeCallbacks(reconcileTintRunnable);
             boolean prevDark = navBar.isDarkIcons();
             navBar.onLuma(luma);
             if (navBar.isDarkIcons() != prevDark) {
@@ -427,7 +449,9 @@ public class NavService extends AccessibilityService {
     }
 
     private String cacheKey(String pkg) {
-        if (pkg == null || pkg.isEmpty()) {
+        if (pkg == null || pkg.isEmpty()
+                || "app.pixelshade".equals(pkg)
+                || "com.android.systemui".equals(pkg)) {
             return null;
         }
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -450,12 +474,16 @@ public class NavService extends AccessibilityService {
         if (explicitDark != null) {
             appliedHintForVisual = true;
             navBar.setDarkIconsHint(explicitDark);
+            main.removeCallbacks(reconcileTintRunnable);
+            main.postDelayed(reconcileTintRunnable, 170);
             return;
         }
         Boolean cached = darkCache.get(cacheKey(pkg));
         if (cached != null) {
             appliedHintForVisual = true;
             navBar.setDarkIconsHint(cached);
+            main.removeCallbacks(reconcileTintRunnable);
+            main.postDelayed(reconcileTintRunnable, 170);
         } else {
             appliedHintForVisual = false;
         }
