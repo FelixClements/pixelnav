@@ -35,9 +35,9 @@ final class NavBar {
     }
 
     private static final PathInterpolator FAST_OUT_SLOW_IN = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
-    /** Hysteresis thresholds matching AOSP RegionSamplingHelper. */
-    private static final float LUMA_TO_DARK_ICONS = 0.55f;
-    private static final float LUMA_TO_LIGHT_ICONS = 0.45f;
+    /** Tight hysteresis around the perceptual midpoint for earliest light<->dark transitions. */
+    private static final float LUMA_TO_DARK_ICONS = 0.52f;
+    private static final float LUMA_TO_LIGHT_ICONS = 0.48f;
 
     private final Context ctx;
     private final WindowManager wm;
@@ -204,11 +204,15 @@ final class NavBar {
             Log.d(Shell.TAG, "tint -> dark=" + dark + " (instant hint)");
             darkIcons = dark;
             hasLumaSample = true;
-            animateDarkIntensity(dark ? 1f : 0f);
+            setDarkIntensityNow(dark ? 1f : 0f);
         }
     }
 
     void onLuma(float medianLuma) {
+        onLuma(medianLuma, false);
+    }
+
+    void onLuma(float medianLuma, boolean snap) {
         boolean first = !hasLumaSample;
         boolean nextDark;
         if (first) {
@@ -222,8 +226,21 @@ final class NavBar {
         if (first || nextDark != darkIcons) {
             Log.d(Shell.TAG, "tint -> dark=" + nextDark + " (luma=" + String.format(java.util.Locale.US, "%.2f", medianLuma) + ")");
             darkIcons = nextDark;
-            animateDarkIntensity(nextDark ? 1f : 0f);
+            if (snap || first) {
+                setDarkIntensityNow(nextDark ? 1f : 0f);
+            } else {
+                animateDarkIntensity(nextDark ? 1f : 0f);
+            }
         }
+    }
+
+    private void setDarkIntensityNow(float target) {
+        if (darkAnim != null) {
+            darkAnim.cancel();
+            darkAnim = null;
+        }
+        darkIntensity = target;
+        applyDarkIntensity();
     }
 
     private void animateDarkIntensity(float target) {
@@ -231,7 +248,7 @@ final class NavBar {
             darkAnim.cancel();
         }
         darkAnim = ValueAnimator.ofFloat(darkIntensity, target);
-        darkAnim.setDuration(25);
+        darkAnim.setDuration(45);
         darkAnim.setInterpolator(FAST_OUT_SLOW_IN);
         darkAnim.addUpdateListener(a -> {
             darkIntensity = (float) a.getAnimatedValue();

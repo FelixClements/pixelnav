@@ -57,6 +57,7 @@ public final class SamplingService extends Binder {
     private Class<?> captureArgsBuilderClass;
     private Object cachedCaptureArgs;
     private volatile long burstUntilMs;
+    private volatile long hotBurstUntilMs;
     private boolean burstRunning;
     private ScheduledFuture<?> nextBurstTask;
 
@@ -205,7 +206,7 @@ public final class SamplingService extends Binder {
         try {
             Object b = captureArgsBuilderClass.getConstructor().newInstance();
             captureArgsBuilderClass.getMethod("setSourceCrop", Rect.class).invoke(b, area);
-            captureArgsBuilderClass.getMethod("setFrameScale", float.class).invoke(b, 0.05f);
+            captureArgsBuilderClass.getMethod("setFrameScale", float.class).invoke(b, 0.03f);
             cachedCaptureArgs = captureArgsBuilderClass.getMethod("build").invoke(b);
         } catch (Throwable t) {
             Log.w(Shell.TAG, "rebuildCaptureArgs failed", t);
@@ -224,7 +225,9 @@ public final class SamplingService extends Binder {
         if (cachedCaptureArgs == null || clientCallback == null) {
             return;
         }
-        burstUntilMs = android.os.SystemClock.uptimeMillis() + 750L;
+        long now = android.os.SystemClock.uptimeMillis();
+        hotBurstUntilMs = now + 450L;
+        burstUntilMs = now + 750L;
         if (!burstRunning) {
             burstRunning = true;
             if (nextBurstTask != null) {
@@ -235,6 +238,7 @@ public final class SamplingService extends Binder {
     }
 
     private synchronized void cancelBurstLocked() {
+        hotBurstUntilMs = 0L;
         burstUntilMs = 0L;
         burstRunning = false;
         if (nextBurstTask != null) {
@@ -249,9 +253,10 @@ public final class SamplingService extends Binder {
             dispatchLuma(luma, true);
         }
         synchronized (this) {
-            if (cachedCaptureArgs != null && clientCallback != null
-                    && android.os.SystemClock.uptimeMillis() < burstUntilMs) {
-                nextBurstTask = sched.schedule(this::runFastCaptureLoop, 4L, TimeUnit.MILLISECONDS);
+            long now = android.os.SystemClock.uptimeMillis();
+            if (cachedCaptureArgs != null && clientCallback != null && now < burstUntilMs) {
+                long delayMs = now < hotBurstUntilMs ? 0L : 10L;
+                nextBurstTask = sched.schedule(this::runFastCaptureLoop, delayMs, TimeUnit.MILLISECONDS);
             } else {
                 burstRunning = false;
                 nextBurstTask = null;
@@ -300,16 +305,16 @@ public final class SamplingService extends Binder {
             if (w <= 0 || h <= 0) {
                 return 0;
             }
-            // Sample background pixels away from the Back slot (and near the outer edge) so
-            // even with our icons or IME cover on screen, we always read pure background pixels.
+            // Sample across the vertical center away from button glyphs so both upward and downward
+            // fades/slides cross the threshold at the earliest possible frame.
             boolean vertical = h > w;
-            float[] fracs = {0.05f, 0.40f, 0.58f, 0.65f, 0.86f, 0.94f};
+            float[] fracs = {0.06f, 0.39f, 0.61f, 0.86f, 0.94f};
             int[] rs = new int[fracs.length];
             int[] gs = new int[fracs.length];
             int[] bs = new int[fracs.length];
             for (int i = 0; i < fracs.length; i++) {
-                int x = vertical ? Math.min(w - 1, Math.max(0, w - 1)) : Math.min(w - 1, Math.round((w - 1) * fracs[i]));
-                int y = vertical ? Math.min(h - 1, Math.round((h - 1) * fracs[i])) : Math.min(h - 1, Math.max(0, h - 1));
+                int x = vertical ? w / 2 : Math.min(w - 1, Math.round((w - 1) * fracs[i]));
+                int y = vertical ? Math.min(h - 1, Math.round((h - 1) * fracs[i])) : h / 2;
                 int px = sw.getPixel(x, y);
                 rs[i] = Color.red(px);
                 gs[i] = Color.green(px);

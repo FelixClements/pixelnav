@@ -126,7 +126,7 @@ public class NavService extends AccessibilityService {
                 return;
             }
             boolean prevDark = navBar.isDarkIcons();
-            navBar.onLuma(luma);
+            navBar.onLuma(luma, "fastcap".equals(source));
             if (navBar.isDarkIcons() != prevDark) {
                 Log.d(Shell.TAG, "tint changed via " + source);
             }
