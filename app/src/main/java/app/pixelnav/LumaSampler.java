@@ -51,6 +51,7 @@ final class LumaSampler {
     private boolean fallbackPending;
     private volatile float lastLuma = -1f;
     private volatile String activeSource = "none";
+    private int lastSeq;
 
     private final Binder callbackBinder = new Binder() {
         @Override
@@ -59,10 +60,19 @@ final class LumaSampler {
                 data.enforceInterface(SamplingService.DESC);
                 float luma = data.readFloat();
                 boolean fastCap = data.dataAvail() >= 4 && data.readInt() == 1;
+                int seq = data.dataAvail() >= 4 ? data.readInt() : 0;
+                synchronized (this) {
+                    if (seq != 0 && seq < lastSeq) {
+                        return true; // Drop out-of-order FLAG_ONEWAY sample
+                    }
+                    if (seq != 0) {
+                        lastSeq = seq;
+                    }
+                }
                 String src = fastCap ? "fastcap" : "surfaceflinger";
                 lastLuma = luma;
                 activeSource = src;
-                main.post(() -> listener.onLuma(luma, src));
+                main.postAtFrontOfQueue(() -> listener.onLuma(luma, src));
                 return true;
             }
             return false;
@@ -73,6 +83,9 @@ final class LumaSampler {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
             remote = service;
+            synchronized (callbackBinder) {
+                lastSeq = 0;
+            }
             Log.i(Shell.TAG, "SamplingService connected");
             pushRegionToRemote();
         }

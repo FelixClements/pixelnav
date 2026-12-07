@@ -37,37 +37,13 @@ public class NavService extends AccessibilityService {
     private DisplayManager dm;
 
     private volatile String foregroundPackage = "";
-    private volatile String visualPackage = "";
     private volatile String homePackage = "";
     private volatile boolean recentsFromHome;
     private volatile long lastRecentsOpenMs;
-    private volatile long lastVisualChangeMs;
     private volatile long suppressImeUntilMs;
-    private volatile boolean appliedHintForVisual;
+    private volatile long homeHintUntilMs;
     private boolean screenOn = true;
-    /** Learned per-(package, nightMode) light/dark icon tint for 0ms instant switching on app changes. */
-    private final java.util.Map<String, Boolean> darkCache = new java.util.HashMap<>();
-    /** Guarantees NavBar always reconciles with the latest real pixel luma after any transition guard. */
-    private final Runnable reconcileTintRunnable = () -> {
-        appliedHintForVisual = false;
-        if (navBar != null && sampler != null) {
-            float luma = sampler.lastLuma();
-            if (luma >= 0f) {
-                navBar.onLuma(luma);
-            }
-        }
-    };
-    private final Runnable commitCacheRunnable = () -> {
-        if (navBar == null) {
-            return;
-        }
-        String key = cacheKey(navBar.isImeVisible() ? "ime" : visualPackage);
-        if (key != null) {
-            boolean dark = navBar.isDarkIcons();
-            darkCache.put(key, dark);
-            prefs(this).edit().putBoolean("cache_" + key, dark).apply();
-        }
-    };
+    private Boolean homeDarkIcons;
 
     private final Shizuku.OnBinderReceivedListener onShizuku = () -> main.post(this::applyState);
 
@@ -99,7 +75,7 @@ public class NavService extends AccessibilityService {
                 }
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 screenOn = true;
-                appliedHintForVisual = false;
+                homeHintUntilMs = 0L;
                 applyState();
                 if (sampler != null) {
                     sampler.onScreenMayHaveChanged();
@@ -128,30 +104,38 @@ public class NavService extends AccessibilityService {
         km = getSystemService(KeyguardManager.class);
         dm = getSystemService(DisplayManager.class);
         refreshHomePackage();
-        loadDarkCache();
+        try {
+            android.view.accessibility.AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null && root.getPackageName() != null) {
+                foregroundPackage = root.getPackageName().toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (prefs(this).contains("home_dark")) {
+            homeDarkIcons = prefs(this).getBoolean("home_dark", false);
+        }
 
         sampler = new LumaSampler(this, (luma, source) -> {
             if (navBar == null) {
                 return;
             }
-            long sinceChange = SystemClock.uptimeMillis() - lastVisualChangeMs;
-            // When we already applied a known cached tint for the destination app, ignore samples
-            // during the 0.5x window transition (~160ms) so the outgoing app doesn't bounce the tint,
-            // and schedule a guaranteed reconcile right after so tint can NEVER get stuck.
-            if (appliedHintForVisual && sinceChange < 160) {
-                main.removeCallbacks(reconcileTintRunnable);
-                main.postDelayed(reconcileTintRunnable, Math.max(10L, 165L - sinceChange));
+            // Brief 100ms guard only right after Lawnchair gains focus so the final closing frame
+            // of the outgoing white app doesn't bounce Home's white icons back to dark.
+            if (SystemClock.uptimeMillis() < homeHintUntilMs) {
                 return;
             }
-            main.removeCallbacks(reconcileTintRunnable);
             boolean prevDark = navBar.isDarkIcons();
             navBar.onLuma(luma);
             if (navBar.isDarkIcons() != prevDark) {
-                Log.d(Shell.TAG, "tint changed via " + source + " (sinceChange=" + sinceChange + "ms)");
+                Log.d(Shell.TAG, "tint changed via " + source);
             }
-            // Commit the settled light/dark tint to cache (debounced so fast samples still get remembered).
-            main.removeCallbacks(commitCacheRunnable);
-            main.postDelayed(commitCacheRunnable, sinceChange >= 180 ? 0 : 220);
+            if (!navBar.isImeVisible() && !homePackage.isEmpty() && homePackage.equals(foregroundPackage)) {
+                boolean dark = navBar.isDarkIcons();
+                if (!Boolean.valueOf(dark).equals(homeDarkIcons)) {
+                    homeDarkIcons = dark;
+                    prefs(this).edit().putBoolean("home_dark", dark).apply();
+                }
+            }
         });
 
         navBar = new NavBar(this, new NavBar.Callbacks() {
@@ -189,11 +173,6 @@ public class NavService extends AccessibilityService {
 
             @Override
             public void onInsetsStateChanged(boolean navVisible, boolean imeVisible) {
-                if (imeVisible && navBar != null) {
-                    applyCachedTintFor("ime");
-                } else if (!imeVisible && navBar != null) {
-                    applyCachedTintFor(visualPackage);
-                }
                 if (imeVisible && navBar != null && sampler != null) {
                     // Sample the keyboard's exact nav bar background RGB right away (20ms fastcap)
                     // and once more at 120ms after slide-in completes.
@@ -203,10 +182,6 @@ public class NavService extends AccessibilityService {
                                 if (navBar != null && navBar.isImeVisible()) {
                                     navBar.setImeCoverColor(rgb);
                                     navBar.onLuma(lum);
-                                    String key = cacheKey("ime");
-                                    if (key != null) {
-                                        darkCache.put(key, navBar.isDarkIcons());
-                                    }
                                 }
                             });
                         }
@@ -294,7 +269,7 @@ public class NavService extends AccessibilityService {
 
     void performBack() {
         Log.d(Shell.TAG, "tap BACK");
-        appliedHintForVisual = false;
+        homeHintUntilMs = 0L;
         if (navBar != null && navBar.isImeVisible()) {
             suppressImeUntilMs = SystemClock.uptimeMillis() + 350;
             navBar.clearImeCoverNow();
@@ -365,8 +340,10 @@ public class NavService extends AccessibilityService {
             return;
         }
 
-        // PixelRecents is always a dark scrim; switch to white icons immediately.
-        onVisualPackageChanged(Sys.PIXEL_RECENTS_PKG, Boolean.FALSE);
+        // PixelRecents is an instant cut to a dark scrim; switch to white icons immediately.
+        if (navBar != null) {
+            navBar.setDarkIconsHint(false);
+        }
         refreshHomePackage();
         boolean fromHome = !homePackage.isEmpty() && homePackage.equals(foregroundPackage);
         recentsFromHome = fromHome;
@@ -438,92 +415,42 @@ public class NavService extends AccessibilityService {
                         && !p.equals("app.pixelshade") && !p.equals("app.pixelvolume")
                         && !p.equals("moe.shizuku.privileged.api")) {
                     foregroundPackage = p;
-                }
-                if (!p.equals("app.pixelvolume")) {
-                    onVisualPackageChanged(p, null);
+                    // When Lawnchair (Home) gains window focus, apply its known wallpaper tint
+                    // immediately so returning from a white app has zero black-on-black frames.
+                    if (!homePackage.isEmpty() && homePackage.equals(p)
+                            && homeDarkIcons != null && navBar != null && !navBar.isImeVisible()) {
+                        homeHintUntilMs = SystemClock.uptimeMillis() + 140L;
+                        navBar.setDarkIconsHint(homeDarkIcons);
+                    } else {
+                        homeHintUntilMs = 0L;
+                    }
                 }
             }
             if (navBar != null) {
                 applyLockCheck();
-                inspectWindows();
+                scheduleInspectWindows();
             }
             if (sampler != null) {
                 sampler.onScreenMayHaveChanged();
             }
         } else if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            // Overlays (PixelShade, PixelPower, dialogs) change windows without TYPE_WINDOW_STATE_CHANGED;
-            // allow fastcap to update immediately if no recent app-switch hint is in flight.
-            if (SystemClock.uptimeMillis() - lastVisualChangeMs >= 160) {
-                appliedHintForVisual = false;
-            }
-            inspectWindows();
+            scheduleInspectWindows();
             if (sampler != null) {
                 sampler.onScreenMayHaveChanged();
             }
         }
     }
 
-    private void loadDarkCache() {
-        try {
-            for (java.util.Map.Entry<String, ?> e : prefs(this).getAll().entrySet()) {
-                if (e.getKey().startsWith("cache_") && e.getValue() instanceof Boolean) {
-                    darkCache.put(e.getKey().substring(6), (Boolean) e.getValue());
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
+    private boolean inspectScheduled;
+    private final Runnable inspectRunnable = () -> {
+        inspectScheduled = false;
+        inspectWindows();
+    };
 
-    private String cacheKey(String pkg) {
-        if (pkg == null || pkg.isEmpty()
-                || "app.pixelshade".equals(pkg)
-                || "com.android.systemui".equals(pkg)) {
-            return null;
-        }
-        int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return pkg + ":" + (night == Configuration.UI_MODE_NIGHT_YES ? "d" : "l");
-    }
-
-    private void onVisualPackageChanged(String pkg, Boolean explicitDark) {
-        if (pkg == null || pkg.isEmpty()) {
-            return;
-        }
-        boolean changed = !pkg.equals(visualPackage);
-        visualPackage = pkg;
-        if (changed || explicitDark != null) {
-            lastVisualChangeMs = SystemClock.uptimeMillis();
-        }
-        if (navBar == null || navBar.isImeVisible()) {
-            appliedHintForVisual = false;
-            return;
-        }
-        if (explicitDark != null) {
-            appliedHintForVisual = true;
-            navBar.setDarkIconsHint(explicitDark);
-            main.removeCallbacks(reconcileTintRunnable);
-            main.postDelayed(reconcileTintRunnable, 170);
-            return;
-        }
-        Boolean cached = darkCache.get(cacheKey(pkg));
-        if (cached != null) {
-            appliedHintForVisual = true;
-            navBar.setDarkIconsHint(cached);
-            main.removeCallbacks(reconcileTintRunnable);
-            main.postDelayed(reconcileTintRunnable, 170);
-        } else {
-            appliedHintForVisual = false;
-        }
-    }
-
-    private void applyCachedTintFor(String pkg) {
-        if (navBar == null || pkg == null || pkg.isEmpty()) {
-            return;
-        }
-        Boolean cached = darkCache.get(cacheKey(pkg));
-        if (cached != null) {
-            lastVisualChangeMs = SystemClock.uptimeMillis();
-            appliedHintForVisual = true;
-            navBar.setDarkIconsHint(cached);
+    private void scheduleInspectWindows() {
+        if (!inspectScheduled) {
+            inspectScheduled = true;
+            main.postDelayed(inspectRunnable, 16);
         }
     }
 

@@ -48,14 +48,17 @@ public final class SamplingService extends Binder {
     private DeathRecipient deathRecipient;
     private Rect currentArea = new Rect();
     private float lastSent = -1f;
+    private int seqCounter;
 
-    // Cached reflection handles for ~20ms tiny-crop captureDisplay
+    // Cached reflection handles for ~18ms tiny-crop captureDisplay
     private Object windowManager;
     private Method captureDisplayMethod;
     private Method createSyncListenerMethod;
     private Class<?> captureArgsBuilderClass;
     private Object cachedCaptureArgs;
-    private final ScheduledFuture<?>[] burstFutures = new ScheduledFuture<?>[6];
+    private volatile long burstUntilMs;
+    private boolean burstRunning;
+    private ScheduledFuture<?> nextBurstTask;
 
     public SamplingService() {
         try {
@@ -211,35 +214,48 @@ public final class SamplingService extends Binder {
     }
 
     /**
-     * Schedules a short burst of tiny 54x6 captureDisplay probes (0ms, 45ms, 105ms, 185ms, 300ms)
-     * so rapid app switches and OS overlays update tint within ~20-50ms instead of waiting for
-     * RegionSamplingThread's 200ms settle debounce. Cancels any prior overlapping burst.
+     * Runs a sequential ~33Hz tiny-crop captureDisplay loop for 550ms whenever the screen transitions
+     * (taps, app switches, keyboard/overlay animations), then stops completely (0% idle CPU).
+     * Each 54x6 capture takes ~18ms, so any light<->dark change is caught within ~25-35ms of the
+     * actual pixels changing on screen — even at the end of a long keyboard+app close animation.
      */
     private synchronized void scheduleBurstLocked() {
-        cancelBurstLocked();
         lastSent = -1f; // Never let stale passive dedup hide a real screen state change
         if (cachedCaptureArgs == null || clientCallback == null) {
             return;
         }
-        long[] delaysMs = {0L, 40L, 95L, 160L, 235L, 320L};
-        for (int i = 0; i < delaysMs.length; i++) {
-            burstFutures[i] = sched.schedule(this::runFastCapture, delaysMs[i], TimeUnit.MILLISECONDS);
+        burstUntilMs = android.os.SystemClock.uptimeMillis() + 550L;
+        if (!burstRunning) {
+            burstRunning = true;
+            if (nextBurstTask != null) {
+                nextBurstTask.cancel(false);
+            }
+            nextBurstTask = sched.schedule(this::runFastCaptureLoop, 0L, TimeUnit.MILLISECONDS);
         }
     }
 
     private synchronized void cancelBurstLocked() {
-        for (int i = 0; i < burstFutures.length; i++) {
-            if (burstFutures[i] != null) {
-                burstFutures[i].cancel(false);
-                burstFutures[i] = null;
-            }
+        burstUntilMs = 0L;
+        burstRunning = false;
+        if (nextBurstTask != null) {
+            nextBurstTask.cancel(false);
+            nextBurstTask = null;
         }
     }
 
-    private void runFastCapture() {
+    private void runFastCaptureLoop() {
         float luma = captureMedianLuma();
         if (luma >= 0f) {
             dispatchLuma(luma, true);
+        }
+        synchronized (this) {
+            if (cachedCaptureArgs != null && clientCallback != null
+                    && android.os.SystemClock.uptimeMillis() < burstUntilMs) {
+                nextBurstTask = sched.schedule(this::runFastCaptureLoop, 4L, TimeUnit.MILLISECONDS);
+            } else {
+                burstRunning = false;
+                nextBurstTask = null;
+            }
         }
     }
 
@@ -325,6 +341,7 @@ public final class SamplingService extends Binder {
 
     private void dispatchLuma(float medianLuma, boolean isFastCap) {
         IBinder cb;
+        int seq;
         synchronized (this) {
             // Only deduplicate passive 60Hz CompositionSamplingListener callbacks; always deliver
             // active fastCap burst samples so the client can never get stuck out of sync after a hint.
@@ -332,6 +349,7 @@ public final class SamplingService extends Binder {
                 return;
             }
             lastSent = medianLuma;
+            seq = ++seqCounter;
             cb = clientCallback;
         }
         if (cb == null) {
@@ -342,6 +360,7 @@ public final class SamplingService extends Binder {
             p.writeInterfaceToken(DESC);
             p.writeFloat(medianLuma);
             p.writeInt(isFastCap ? 1 : 0);
+            p.writeInt(seq);
             cb.transact(CB_ON_LUMA, p, null, IBinder.FLAG_ONEWAY);
         } catch (Throwable t) {
             stopLocked();

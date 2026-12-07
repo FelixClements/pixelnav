@@ -199,7 +199,7 @@ final class NavBar {
     }
 
     void setDarkIconsHint(boolean dark) {
-        if (dark != darkIcons || Math.abs(darkIntensity - (dark ? 1f : 0f)) > 0.01f) {
+        if (!hasLumaSample || dark != darkIcons) {
             Log.d(Shell.TAG, "tint -> dark=" + dark + " (instant hint)");
             darkIcons = dark;
             hasLumaSample = true;
@@ -208,8 +208,9 @@ final class NavBar {
     }
 
     void onLuma(float medianLuma) {
+        boolean first = !hasLumaSample;
         boolean nextDark;
-        if (!hasLumaSample) {
+        if (first) {
             hasLumaSample = true;
             nextDark = medianLuma >= 0.50f;
         } else if (darkIcons) {
@@ -217,7 +218,7 @@ final class NavBar {
         } else {
             nextDark = medianLuma >= LUMA_TO_DARK_ICONS;
         }
-        if (nextDark != darkIcons || Math.abs(darkIntensity - (nextDark ? 1f : 0f)) > 0.01f) {
+        if (first || nextDark != darkIcons) {
             Log.d(Shell.TAG, "tint -> dark=" + nextDark + " (luma=" + String.format(java.util.Locale.US, "%.2f", medianLuma) + ")");
             darkIcons = nextDark;
             animateDarkIntensity(nextDark ? 1f : 0f);
@@ -229,7 +230,7 @@ final class NavBar {
             darkAnim.cancel();
         }
         darkAnim = ValueAnimator.ofFloat(darkIntensity, target);
-        darkAnim.setDuration(35);
+        darkAnim.setDuration(25);
         darkAnim.setInterpolator(FAST_OUT_SLOW_IN);
         darkAnim.addUpdateListener(a -> {
             darkIntensity = (float) a.getAnimatedValue();
