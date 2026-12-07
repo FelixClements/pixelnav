@@ -7,13 +7,15 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
 import android.view.CompositionSamplingListener;
+import android.view.SurfaceControl;
 
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 /**
  * Runs as the shell uid inside a Shizuku UserService so it can register a SurfaceFlinger
  * CompositionSamplingListener (the same zero-copy GPU median-luma API SystemUI uses) on the
- * nav bar region. Automatically unregisters and exits if the client app dies.
+ * nav bar region. Uses our overlay's SurfaceControl as stopLayer so our own ripples and icon
+ * animations never delay or reset SurfaceFlinger's sampling timer.
  */
 public final class SamplingService extends Binder {
     static final String DESC = "app.pixelnav.ISamplingService";
@@ -23,6 +25,7 @@ public final class SamplingService extends Binder {
     private static final int TRANSACTION_DESTROY = 16777115;
 
     private CompositionSamplingListener listener;
+    private SurfaceControl currentStopLayer;
     private IBinder clientCallback;
     private DeathRecipient deathRecipient;
     private float lastSent = -1f;
@@ -49,7 +52,15 @@ public final class SamplingService extends Binder {
             int t = data.readInt();
             int r = data.readInt();
             int b = data.readInt();
-            boolean ok = startLocked(cb, new Rect(l, t, r, b));
+            SurfaceControl stopLayer = null;
+            if (data.readInt() == 1) {
+                try {
+                    stopLayer = SurfaceControl.CREATOR.createFromParcel(data);
+                } catch (Throwable ex) {
+                    Log.w(Shell.TAG, "SurfaceControl unparcel failed", ex);
+                }
+            }
+            boolean ok = startLocked(cb, new Rect(l, t, r, b), stopLayer);
             if (reply != null) {
                 reply.writeNoException();
                 reply.writeInt(ok ? 1 : 0);
@@ -67,9 +78,12 @@ public final class SamplingService extends Binder {
         return super.onTransact(code, data, reply, flags);
     }
 
-    private synchronized boolean startLocked(IBinder cb, Rect area) {
+    private synchronized boolean startLocked(IBinder cb, Rect area, SurfaceControl stopLayer) {
         stopLocked();
         if (cb == null || area.isEmpty()) {
+            if (stopLayer != null) {
+                stopLayer.release();
+            }
             return false;
         }
         try {
@@ -86,8 +100,24 @@ public final class SamplingService extends Binder {
                     dispatchLuma(medianLuma);
                 }
             };
-            CompositionSamplingListener.register(listener, 0, null, area);
-            Log.i(Shell.TAG, "CompositionSamplingListener registered for " + area);
+            SurfaceControl validStop = (stopLayer != null && stopLayer.isValid()) ? stopLayer : null;
+            boolean usedStop = false;
+            if (validStop != null) {
+                try {
+                    CompositionSamplingListener.register(listener, 0, validStop, area);
+                    currentStopLayer = validStop;
+                    usedStop = true;
+                } catch (Throwable t) {
+                    Log.w(Shell.TAG, "register with stopLayer failed, falling back to null", t);
+                    validStop.release();
+                }
+            } else if (stopLayer != null) {
+                stopLayer.release();
+            }
+            if (!usedStop) {
+                CompositionSamplingListener.register(listener, 0, null, area);
+            }
+            Log.i(Shell.TAG, "CompositionSamplingListener registered for " + area + " stopLayer=" + usedStop);
             return true;
         } catch (Throwable t) {
             Log.w(Shell.TAG, "CompositionSamplingListener register failed", t);
@@ -131,6 +161,13 @@ public final class SamplingService extends Binder {
             } catch (Throwable ignored) {
             }
             listener = null;
+        }
+        if (currentStopLayer != null) {
+            try {
+                currentStopLayer.release();
+            } catch (Throwable ignored) {
+            }
+            currentStopLayer = null;
         }
         if (clientCallback != null && deathRecipient != null) {
             try {

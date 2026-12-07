@@ -15,6 +15,7 @@ import android.os.Parcel;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
+import android.view.SurfaceControl;
 
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
@@ -40,6 +41,8 @@ final class LumaSampler {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     private Rect region = new Rect();
+    private SurfaceControl stopLayer;
+    private boolean stopLayerSent;
     private boolean started;
     private boolean liveActive;
     private IBinder remote;
@@ -93,23 +96,62 @@ final class LumaSampler {
         return activeSource;
     }
 
+    void setStopLayer(SurfaceControl sc) {
+        boolean hadValid = this.stopLayer != null && this.stopLayer.isValid();
+        boolean nowValid = sc != null && sc.isValid();
+        this.stopLayer = sc;
+        if (started && remote != null && nowValid && (!hadValid || !stopLayerSent)) {
+            pushRegionToRemote();
+        }
+    }
+
     void start(Rect navRegion) {
+        boolean regionChanged = !region.equals(navRegion);
         region = new Rect(navRegion);
         if (started) {
-            pushRegionToRemote();
+            if (regionChanged || !liveActive || (stopLayer != null && stopLayer.isValid() && !stopLayerSent)) {
+                pushRegionToRemote();
+            }
             if (!liveActive) {
                 triggerFallbackSample();
             }
             return;
         }
         started = true;
-        bindRemote();
+        if (remote != null) {
+            pushRegionToRemote();
+        } else {
+            bindRemote();
+        }
         // Run one initial fallback sample shortly in case remote takes a moment or isn't permitted.
         main.postDelayed(() -> {
             if (started && !liveActive) {
                 triggerFallbackSample();
             }
         }, 400);
+    }
+
+    /** Stops sampling without unbinding the Shizuku UserService, so resuming takes <1ms. */
+    void pause() {
+        started = false;
+        liveActive = false;
+        stopLayerSent = false;
+        main.removeCallbacks(fallbackRunnable);
+        if (remote != null) {
+            IBinder r = remote;
+            bg.execute(() -> {
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeInterfaceToken(SamplingService.DESC);
+                    r.transact(SamplingService.TX_STOP, data, reply, 0);
+                } catch (Throwable ignored) {
+                } finally {
+                    data.recycle();
+                    reply.recycle();
+                }
+            });
+        }
     }
 
     void updateRegion(Rect navRegion) {
@@ -146,6 +188,7 @@ final class LumaSampler {
     void stop() {
         started = false;
         liveActive = false;
+        stopLayerSent = false;
         main.removeCallbacks(fallbackRunnable);
         if (remote != null) {
             Parcel data = Parcel.obtain();
@@ -189,6 +232,7 @@ final class LumaSampler {
     private void pushRegionToRemote() {
         IBinder r = remote;
         Rect area = new Rect(region);
+        SurfaceControl sc = stopLayer;
         if (r == null || area.isEmpty() || !started) {
             return;
         }
@@ -202,10 +246,16 @@ final class LumaSampler {
                 data.writeInt(area.top);
                 data.writeInt(area.right);
                 data.writeInt(area.bottom);
+                boolean hasStop = sc != null && sc.isValid();
+                data.writeInt(hasStop ? 1 : 0);
+                if (hasStop) {
+                    sc.writeToParcel(data, 0);
+                }
                 r.transact(SamplingService.TX_SET_REGION, data, reply, 0);
                 reply.readException();
                 boolean ok = reply.readInt() == 1;
                 liveActive = ok;
+                stopLayerSent = ok && hasStop;
                 if (!ok) {
                     Log.w(Shell.TAG, "SamplingService rejected region, falling back to screenshot");
                     main.post(this::triggerFallbackSample);
@@ -213,6 +263,7 @@ final class LumaSampler {
             } catch (Throwable t) {
                 Log.w(Shell.TAG, "pushRegionToRemote failed", t);
                 liveActive = false;
+                stopLayerSent = false;
                 main.post(this::triggerFallbackSample);
             } finally {
                 data.recycle();

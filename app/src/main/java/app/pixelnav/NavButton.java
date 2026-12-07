@@ -272,7 +272,7 @@ final class NavButton extends View {
                 rippleFadeAnim.cancel();
             }
             rippleFadeAnim = ValueAnimator.ofFloat(rippleAlpha, 0f);
-            rippleFadeAnim.setDuration(240);
+            rippleFadeAnim.setDuration(170);
             rippleFadeAnim.setInterpolator(FAST_OUT_SLOW_IN);
             rippleFadeAnim.addUpdateListener(a -> {
                 rippleAlpha = (float) a.getAnimatedValue();

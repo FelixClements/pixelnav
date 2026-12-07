@@ -37,10 +37,26 @@ public class NavService extends AccessibilityService {
     private DisplayManager dm;
 
     private volatile String foregroundPackage = "";
+    private volatile String visualPackage = "";
     private volatile String homePackage = "";
     private volatile boolean recentsFromHome;
     private volatile long lastRecentsOpenMs;
+    private volatile long lastVisualChangeMs;
+    private volatile boolean appliedHintForVisual;
     private boolean screenOn = true;
+    /** Learned per-(package, nightMode) light/dark icon tint for 0ms instant switching on app changes. */
+    private final java.util.Map<String, Boolean> darkCache = new java.util.HashMap<>();
+    private final Runnable commitCacheRunnable = () -> {
+        if (navBar == null) {
+            return;
+        }
+        String key = cacheKey(navBar.isImeVisible() ? "ime" : visualPackage);
+        if (key != null) {
+            boolean dark = navBar.isDarkIcons();
+            darkCache.put(key, dark);
+            prefs(this).edit().putBoolean("cache_" + key, dark).apply();
+        }
+    };
 
     private final Shizuku.OnBinderReceivedListener onShizuku = () -> main.post(this::applyState);
 
@@ -68,7 +84,7 @@ public class NavService extends AccessibilityService {
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 screenOn = false;
                 if (sampler != null) {
-                    sampler.stop();
+                    sampler.pause();
                 }
             } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 screenOn = true;
@@ -92,11 +108,23 @@ public class NavService extends AccessibilityService {
         km = getSystemService(KeyguardManager.class);
         dm = getSystemService(DisplayManager.class);
         refreshHomePackage();
+        loadDarkCache();
 
         sampler = new LumaSampler(this, (luma, source) -> {
-            if (navBar != null) {
-                navBar.onLuma(luma);
+            if (navBar == null) {
+                return;
             }
+            long sinceChange = SystemClock.uptimeMillis() - lastVisualChangeMs;
+            // If we just applied an instant cached tint for the new app, ignore late samples from
+            // the outgoing app during the first ~140ms of the transition so icons don't bounce.
+            if (appliedHintForVisual && sinceChange < 140) {
+                return;
+            }
+            navBar.onLuma(luma);
+            // Commit the settled light/dark tint to cache (debounced so fast SurfaceFlinger samples
+            // at <180ms still get remembered once the transition settles).
+            main.removeCallbacks(commitCacheRunnable);
+            main.postDelayed(commitCacheRunnable, sinceChange >= 180 ? 0 : 220);
         });
 
         navBar = new NavBar(this, new NavBar.Callbacks() {
@@ -134,6 +162,11 @@ public class NavService extends AccessibilityService {
 
             @Override
             public void onInsetsStateChanged(boolean navVisible, boolean imeVisible) {
+                if (imeVisible && navBar != null) {
+                    applyCachedTintFor("ime");
+                } else if (!imeVisible && navBar != null) {
+                    applyCachedTintFor(visualPackage);
+                }
                 if (imeVisible && navBar != null && sampler != null) {
                     // Sample the keyboard's exact nav bar background RGB right after it finishes sliding in,
                     // so our cover seamlessly hides ColorOS's forced-visible ▽ icon on any keyboard theme.
@@ -143,6 +176,10 @@ public class NavService extends AccessibilityService {
                                 if (navBar != null && navBar.isImeVisible()) {
                                     navBar.setImeCoverColor(rgb);
                                     navBar.onLuma(lum);
+                                    String key = cacheKey("ime");
+                                    if (key != null) {
+                                        darkCache.put(key, navBar.isDarkIcons());
+                                    }
                                 }
                             });
                         }
@@ -150,11 +187,19 @@ public class NavService extends AccessibilityService {
                 }
                 if (sampler != null && screenOn) {
                     if (navVisible && isEnabled(NavService.this) && !isLocked()) {
+                        sampler.setStopLayer(navBar.getSurfaceControl());
                         sampler.start(navBar.getScreenRect());
                         sampler.onScreenMayHaveChanged();
                     } else if (!navVisible) {
-                        sampler.stop();
+                        sampler.pause();
                     }
+                }
+            }
+
+            @Override
+            public void onSurfaceControlReady(android.view.SurfaceControl sc) {
+                if (sampler != null) {
+                    sampler.setStopLayer(sc);
                 }
             }
         });
@@ -210,9 +255,10 @@ public class NavService extends AccessibilityService {
 
         if (sampler != null) {
             if (wantHideSystem && screenOn && navBar != null && navBar.isBarShowing()) {
+                sampler.setStopLayer(navBar.getSurfaceControl());
                 sampler.start(navBar.getScreenRect());
             } else {
-                sampler.stop();
+                sampler.pause();
             }
         }
     }
@@ -227,6 +273,7 @@ public class NavService extends AccessibilityService {
 
     void performHome() {
         Log.d(Shell.TAG, "tap HOME");
+        applyCachedTintFor(homePackage);
         Shell.closeSystemDialogs("homekey");
         boolean ok = performGlobalAction(GLOBAL_ACTION_HOME);
         if (!ok) {
@@ -257,6 +304,8 @@ public class NavService extends AccessibilityService {
             return;
         }
 
+        // PixelRecents is always a dark scrim; switch to white icons immediately.
+        onVisualPackageChanged(Sys.PIXEL_RECENTS_PKG, Boolean.FALSE);
         refreshHomePackage();
         boolean fromHome = !homePackage.isEmpty() && homePackage.equals(foregroundPackage);
         recentsFromHome = fromHome;
@@ -326,6 +375,9 @@ public class NavService extends AccessibilityService {
                         && !p.equals("moe.shizuku.privileged.api")) {
                     foregroundPackage = p;
                 }
+                if (!p.equals("com.android.systemui") && !p.equals("app.pixelvolume")) {
+                    onVisualPackageChanged(p, null);
+                }
             }
             if (navBar != null) {
                 applyLockCheck();
@@ -339,6 +391,64 @@ public class NavService extends AccessibilityService {
             if (sampler != null) {
                 sampler.onScreenMayHaveChanged();
             }
+        }
+    }
+
+    private void loadDarkCache() {
+        try {
+            for (java.util.Map.Entry<String, ?> e : prefs(this).getAll().entrySet()) {
+                if (e.getKey().startsWith("cache_") && e.getValue() instanceof Boolean) {
+                    darkCache.put(e.getKey().substring(6), (Boolean) e.getValue());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String cacheKey(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return null;
+        }
+        int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return pkg + ":" + (night == Configuration.UI_MODE_NIGHT_YES ? "d" : "l");
+    }
+
+    private void onVisualPackageChanged(String pkg, Boolean explicitDark) {
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        boolean changed = !pkg.equals(visualPackage);
+        visualPackage = pkg;
+        if (changed || explicitDark != null) {
+            lastVisualChangeMs = SystemClock.uptimeMillis();
+        }
+        if (navBar == null || navBar.isImeVisible()) {
+            appliedHintForVisual = false;
+            return;
+        }
+        if (explicitDark != null) {
+            appliedHintForVisual = true;
+            navBar.setDarkIconsHint(explicitDark);
+            return;
+        }
+        Boolean cached = darkCache.get(cacheKey(pkg));
+        if (cached != null) {
+            appliedHintForVisual = true;
+            navBar.setDarkIconsHint(cached);
+        } else {
+            appliedHintForVisual = false;
+        }
+    }
+
+    private void applyCachedTintFor(String pkg) {
+        if (navBar == null || pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        Boolean cached = darkCache.get(cacheKey(pkg));
+        if (cached != null) {
+            lastVisualChangeMs = SystemClock.uptimeMillis();
+            appliedHintForVisual = true;
+            navBar.setDarkIconsHint(cached);
         }
     }
 

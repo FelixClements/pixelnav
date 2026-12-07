@@ -30,6 +30,7 @@ final class NavBar {
         void onImeSwitcherTap();
         void onNavRegionChanged(Rect screenRect);
         void onInsetsStateChanged(boolean navVisible, boolean imeVisible);
+        void onSurfaceControlReady(android.view.SurfaceControl sc);
     }
 
     private static final PathInterpolator FAST_OUT_SLOW_IN = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
@@ -178,6 +179,15 @@ final class NavBar {
         return new Rect(currentScreenRect);
     }
 
+    void setDarkIconsHint(boolean dark) {
+        if (dark != darkIcons || Math.abs(darkIntensity - (dark ? 1f : 0f)) > 0.01f) {
+            Log.d(Shell.TAG, "tint -> dark=" + dark + " (instant hint)");
+            darkIcons = dark;
+            hasLumaSample = true;
+            animateDarkIntensity(dark ? 1f : 0f);
+        }
+    }
+
     void onLuma(float medianLuma) {
         boolean nextDark;
         if (!hasLumaSample) {
@@ -189,6 +199,7 @@ final class NavBar {
             nextDark = medianLuma >= LUMA_TO_DARK_ICONS;
         }
         if (nextDark != darkIcons || Math.abs(darkIntensity - (nextDark ? 1f : 0f)) > 0.01f) {
+            Log.d(Shell.TAG, "tint -> dark=" + nextDark + " (luma=" + String.format(java.util.Locale.US, "%.2f", medianLuma) + ")");
             darkIcons = nextDark;
             animateDarkIntensity(nextDark ? 1f : 0f);
         }
@@ -199,7 +210,7 @@ final class NavBar {
             darkAnim.cancel();
         }
         darkAnim = ValueAnimator.ofFloat(darkIntensity, target);
-        darkAnim.setDuration(150);
+        darkAnim.setDuration(55);
         darkAnim.setInterpolator(FAST_OUT_SLOW_IN);
         darkAnim.addUpdateListener(a -> {
             darkIntensity = (float) a.getAnimatedValue();
@@ -316,8 +327,32 @@ final class NavBar {
             barAdded = true;
             applyButtonPrefs();
             applyDarkIntensity();
+            root.post(this::publishSurfaceControl);
         } catch (Throwable t) {
             Log.w(Shell.TAG, "NavBar addView failed", t);
+        }
+    }
+
+    void publishSurfaceControl() {
+        android.view.SurfaceControl sc = getSurfaceControl();
+        if (sc != null && sc.isValid()) {
+            cb.onSurfaceControlReady(sc);
+        }
+    }
+
+    android.view.SurfaceControl getSurfaceControl() {
+        if (root == null) {
+            return null;
+        }
+        try {
+            Object vri = View.class.getMethod("getViewRootImpl").invoke(root);
+            if (vri == null) {
+                return null;
+            }
+            return (android.view.SurfaceControl) vri.getClass().getMethod("getSurfaceControl").invoke(vri);
+        } catch (Throwable t) {
+            Log.w(Shell.TAG, "getSurfaceControl failed", t);
+            return null;
         }
     }
 
@@ -425,6 +460,9 @@ final class NavBar {
         }
         boolean shouldShow = enabled && !locked && navSystemVisible;
         root.setVisibility(shouldShow ? View.VISIBLE : View.GONE);
+        if (shouldShow) {
+            root.post(this::publishSurfaceControl);
+        }
     }
 
     private void updateImeUi(boolean animate) {
