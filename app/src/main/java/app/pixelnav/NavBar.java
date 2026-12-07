@@ -31,6 +31,7 @@ final class NavBar {
         void onNavRegionChanged(Rect screenRect);
         void onInsetsStateChanged(boolean navVisible, boolean imeVisible);
         void onSurfaceControlReady(android.view.SurfaceControl sc);
+        void onOutsideTouch();
     }
 
     private static final PathInterpolator FAST_OUT_SLOW_IN = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
@@ -302,6 +303,12 @@ final class NavBar {
         root = new FrameLayout(ctx);
         root.setClipChildren(false);
         root.setClipToPadding(false);
+        root.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_OUTSIDE) {
+                cb.onOutsideTouch();
+            }
+            return false;
+        });
 
         backBtn = new NavButton(ctx, NavButton.Kind.BACK);
         backBtn.setContentDescription("Back");
@@ -332,6 +339,7 @@ final class NavBar {
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH

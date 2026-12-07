@@ -224,7 +224,7 @@ public final class SamplingService extends Binder {
         if (cachedCaptureArgs == null || clientCallback == null) {
             return;
         }
-        burstUntilMs = android.os.SystemClock.uptimeMillis() + 550L;
+        burstUntilMs = android.os.SystemClock.uptimeMillis() + 750L;
         if (!burstRunning) {
             burstRunning = true;
             if (nextBurstTask != null) {

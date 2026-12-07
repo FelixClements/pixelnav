@@ -42,6 +42,7 @@ public class NavService extends AccessibilityService {
     private volatile long lastRecentsOpenMs;
     private volatile long suppressImeUntilMs;
     private volatile long homeHintUntilMs;
+    private volatile long learnHomeUntilMs;
     private boolean screenOn = true;
     private Boolean homeDarkIcons;
 
@@ -129,7 +130,10 @@ public class NavService extends AccessibilityService {
             if (navBar.isDarkIcons() != prevDark) {
                 Log.d(Shell.TAG, "tint changed via " + source);
             }
-            if (!navBar.isImeVisible() && !homePackage.isEmpty() && homePackage.equals(foregroundPackage)) {
+            // Only learn homeDarkIcons shortly after returning to Home (not while Lawnchair's light
+            // app drawer is open inside the same app.lawnchair package).
+            if (!navBar.isImeVisible() && !homePackage.isEmpty() && homePackage.equals(foregroundPackage)
+                    && (homeDarkIcons == null || SystemClock.uptimeMillis() < learnHomeUntilMs)) {
                 boolean dark = navBar.isDarkIcons();
                 if (!Boolean.valueOf(dark).equals(homeDarkIcons)) {
                     homeDarkIcons = dark;
@@ -204,6 +208,13 @@ public class NavService extends AccessibilityService {
             public void onSurfaceControlReady(android.view.SurfaceControl sc) {
                 if (sampler != null) {
                     sampler.setStopLayer(sc);
+                }
+            }
+
+            @Override
+            public void onOutsideTouch() {
+                if (sampler != null) {
+                    sampler.onScreenMayHaveChanged();
                 }
             }
         });
@@ -286,6 +297,7 @@ public class NavService extends AccessibilityService {
 
     void performHome() {
         Log.d(Shell.TAG, "tap HOME");
+        learnHomeUntilMs = SystemClock.uptimeMillis() + 800L;
         if (navBar != null) {
             if (navBar.isImeVisible()) {
                 suppressImeUntilMs = SystemClock.uptimeMillis() + 400;
@@ -415,9 +427,11 @@ public class NavService extends AccessibilityService {
                         && !p.equals("app.pixelshade") && !p.equals("app.pixelvolume")
                         && !p.equals("moe.shizuku.privileged.api")) {
                     foregroundPackage = p;
-                    // When Lawnchair (Home) gains window focus, apply its known wallpaper tint
-                    // immediately so returning from a white app has zero black-on-black frames.
-                    if (!homePackage.isEmpty() && homePackage.equals(p)
+                    // When Lawnchair's Home screen (not its App Drawer) gains focus, apply its known
+                    // wallpaper tint immediately so returning from a white app has near-zero lag.
+                    CharSequence title = e.getText().isEmpty() ? null : e.getText().get(0);
+                    boolean isAppDrawer = title != null && title.toString().toLowerCase(java.util.Locale.ROOT).contains("app");
+                    if (!homePackage.isEmpty() && homePackage.equals(p) && !isAppDrawer
                             && homeDarkIcons != null && navBar != null && !navBar.isImeVisible()) {
                         homeHintUntilMs = SystemClock.uptimeMillis() + 140L;
                         navBar.setDarkIconsHint(homeDarkIcons);
