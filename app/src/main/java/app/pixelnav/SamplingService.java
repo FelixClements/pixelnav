@@ -305,25 +305,31 @@ public final class SamplingService extends Binder {
             if (w <= 0 || h <= 0) {
                 return 0;
             }
-            // Sample across the vertical center away from button glyphs so both upward and downward
-            // fades/slides cross the threshold at the earliest possible frame.
+            // Sample a 10-point grid (two rows, away from button glyphs) so scrolling icons/content
+            // don't cause single-row luma jitter while still catching fades early.
             boolean vertical = h > w;
             float[] fracs = {0.06f, 0.39f, 0.61f, 0.86f, 0.94f};
-            int[] rs = new int[fracs.length];
-            int[] gs = new int[fracs.length];
-            int[] bs = new int[fracs.length];
-            for (int i = 0; i < fracs.length; i++) {
-                int x = vertical ? w / 2 : Math.min(w - 1, Math.round((w - 1) * fracs[i]));
-                int y = vertical ? Math.min(h - 1, Math.round((h - 1) * fracs[i])) : h / 2;
-                int px = sw.getPixel(x, y);
-                rs[i] = Color.red(px);
-                gs[i] = Color.green(px);
-                bs[i] = Color.blue(px);
+            int[] rs = new int[fracs.length * 2];
+            int[] gs = new int[fracs.length * 2];
+            int[] bs = new int[fracs.length * 2];
+            int r0 = vertical ? Math.max(0, w / 2) : Math.max(0, h / 2);
+            int r1 = vertical ? Math.max(0, w - 1) : Math.max(0, h - 1);
+            int idx = 0;
+            for (int row : new int[]{r0, r1}) {
+                for (float frac : fracs) {
+                    int x = vertical ? row : Math.min(w - 1, Math.round((w - 1) * frac));
+                    int y = vertical ? Math.min(h - 1, Math.round((h - 1) * frac)) : row;
+                    int px = sw.getPixel(x, y);
+                    rs[idx] = Color.red(px);
+                    gs[idx] = Color.green(px);
+                    bs[idx] = Color.blue(px);
+                    idx++;
+                }
             }
             Arrays.sort(rs);
             Arrays.sort(gs);
             Arrays.sort(bs);
-            int mid = fracs.length / 2;
+            int mid = rs.length / 2;
             return Color.rgb(rs[mid], gs[mid], bs[mid]);
         } catch (Throwable t) {
             Log.d(Shell.TAG, "captureMedianRgb failed: " + t.getMessage());

@@ -42,9 +42,19 @@ public class NavService extends AccessibilityService {
     private volatile long lastRecentsOpenMs;
     private volatile long suppressImeUntilMs;
     private volatile long homeHintUntilMs;
-    private volatile long learnHomeUntilMs;
     private boolean screenOn = true;
     private Boolean homeDarkIcons;
+    private final Runnable learnHomeRunnable = () -> {
+        if (navBar != null && !navBar.isImeVisible()
+                && !homePackage.isEmpty() && homePackage.equals(foregroundPackage)) {
+            boolean dark = navBar.isDarkIcons();
+            if (!Boolean.valueOf(dark).equals(homeDarkIcons)) {
+                homeDarkIcons = dark;
+                prefs(this).edit().putBoolean("home_dark_v2", dark).apply();
+                Log.i(Shell.TAG, "learned home_dark_v2=" + dark);
+            }
+        }
+    };
 
     private final Shizuku.OnBinderReceivedListener onShizuku = () -> main.post(this::applyState);
 
@@ -112,15 +122,15 @@ public class NavService extends AccessibilityService {
             }
         } catch (Throwable ignored) {
         }
-        if (prefs(this).contains("home_dark")) {
-            homeDarkIcons = prefs(this).getBoolean("home_dark", false);
+        if (prefs(this).contains("home_dark_v2")) {
+            homeDarkIcons = prefs(this).getBoolean("home_dark_v2", false);
         }
 
         sampler = new LumaSampler(this, (luma, source) -> {
             if (navBar == null) {
                 return;
             }
-            // Brief 100ms guard only right after Lawnchair gains focus so the final closing frame
+            // Brief 140ms guard only right after Lawnchair gains focus so the final closing frame
             // of the outgoing white app doesn't bounce Home's white icons back to dark.
             if (SystemClock.uptimeMillis() < homeHintUntilMs) {
                 return;
@@ -129,16 +139,6 @@ public class NavService extends AccessibilityService {
             navBar.onLuma(luma, "fastcap".equals(source));
             if (navBar.isDarkIcons() != prevDark) {
                 Log.d(Shell.TAG, "tint changed via " + source);
-            }
-            // Only learn homeDarkIcons shortly after returning to Home (not while Lawnchair's light
-            // app drawer is open inside the same app.lawnchair package).
-            if (!navBar.isImeVisible() && !homePackage.isEmpty() && homePackage.equals(foregroundPackage)
-                    && (homeDarkIcons == null || SystemClock.uptimeMillis() < learnHomeUntilMs)) {
-                boolean dark = navBar.isDarkIcons();
-                if (!Boolean.valueOf(dark).equals(homeDarkIcons)) {
-                    homeDarkIcons = dark;
-                    prefs(this).edit().putBoolean("home_dark", dark).apply();
-                }
             }
         });
 
@@ -297,7 +297,8 @@ public class NavService extends AccessibilityService {
 
     void performHome() {
         Log.d(Shell.TAG, "tap HOME");
-        learnHomeUntilMs = SystemClock.uptimeMillis() + 800L;
+        main.removeCallbacks(learnHomeRunnable);
+        main.postDelayed(learnHomeRunnable, 650L);
         if (navBar != null) {
             if (navBar.isImeVisible()) {
                 suppressImeUntilMs = SystemClock.uptimeMillis() + 400;

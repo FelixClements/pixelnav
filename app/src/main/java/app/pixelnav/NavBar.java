@@ -35,9 +35,9 @@ final class NavBar {
     }
 
     private static final PathInterpolator FAST_OUT_SLOW_IN = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
-    /** Tight hysteresis around the perceptual midpoint for earliest light<->dark transitions. */
-    private static final float LUMA_TO_DARK_ICONS = 0.52f;
-    private static final float LUMA_TO_LIGHT_ICONS = 0.48f;
+    /** Solid hysteresis around 0.50 so mid-grey scrolling content doesn't flicker. */
+    private static final float LUMA_TO_DARK_ICONS = 0.55f;
+    private static final float LUMA_TO_LIGHT_ICONS = 0.45f;
 
     private final Context ctx;
     private final WindowManager wm;
@@ -226,10 +226,10 @@ final class NavBar {
         if (first || nextDark != darkIcons) {
             Log.d(Shell.TAG, "tint -> dark=" + nextDark + " (luma=" + String.format(java.util.Locale.US, "%.2f", medianLuma) + ")");
             darkIcons = nextDark;
-            if (snap || first) {
+            if (first) {
                 setDarkIntensityNow(nextDark ? 1f : 0f);
             } else {
-                animateDarkIntensity(nextDark ? 1f : 0f);
+                animateDarkIntensity(nextDark ? 1f : 0f, snap ? 25 : 45);
             }
         }
     }
@@ -243,12 +243,12 @@ final class NavBar {
         applyDarkIntensity();
     }
 
-    private void animateDarkIntensity(float target) {
+    private void animateDarkIntensity(float target, long durationMs) {
         if (darkAnim != null) {
             darkAnim.cancel();
         }
         darkAnim = ValueAnimator.ofFloat(darkIntensity, target);
-        darkAnim.setDuration(45);
+        darkAnim.setDuration(durationMs);
         darkAnim.setInterpolator(FAST_OUT_SLOW_IN);
         darkAnim.addUpdateListener(a -> {
             darkIntensity = (float) a.getAnimatedValue();
