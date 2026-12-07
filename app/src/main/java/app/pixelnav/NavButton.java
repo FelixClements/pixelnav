@@ -42,6 +42,7 @@ final class NavButton extends View {
     private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint coverPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path backPath = new Path();
     private final RectF tmpRect = new RectF();
 
@@ -50,10 +51,11 @@ final class NavButton extends View {
     private boolean hapticsEnabled = true;
     private boolean verticalBar;
     private float darkIntensity; // 0 = white icons, 1 = dark icons
-    private float iconRotation;  // 0 = normal, -90 = Back rotated to ▼ (dismiss IME)
+    private float iconRotation;  // 0 = normal ◀, +30 = equilateral tilt to ▼ (dismiss IME)
     private float pressScale = 1f;
     private float rippleRadiusFrac;
     private float rippleAlpha;
+    private int imeCoverColor; // Small circular cover behind ▼ only (0 = transparent/off)
     private boolean pressedDown;
     private boolean longPressFired;
 
@@ -82,8 +84,18 @@ final class NavButton extends View {
         iconPaint.setStyle(Paint.Style.FILL);
         shadowPaint.setStyle(Paint.Style.FILL);
         ripplePaint.setStyle(Paint.Style.FILL);
+        coverPaint.setStyle(Paint.Style.FILL);
         buildBackTrianglePath();
         updateColors();
+    }
+
+    /** Sets a tiny circular cover directly behind ▼ while IME is open (0 = off). */
+    void setImeCoverColor(int argb) {
+        if (this.imeCoverColor != argb) {
+            this.imeCoverColor = argb;
+            coverPaint.setColor(argb);
+            invalidate();
+        }
     }
 
     private float dp(float v) {
@@ -117,12 +129,12 @@ final class NavButton extends View {
         }
     }
 
-    /** Smoothly rotates the Back button between ◀ (0°) and ▼ (-90° when IME is visible). */
+    /** Smoothly tilts the equilateral Back triangle between ◀ (0°) and ▼ (+30° when IME is visible). */
     void setBackDown(boolean down, boolean animate) {
         if (kind != Kind.BACK) {
             return;
         }
-        float target = down ? -90f : 0f;
+        float target = down ? 30f : 0f;
         if (rotAnim != null) {
             rotAnim.cancel();
         }
@@ -132,7 +144,7 @@ final class NavButton extends View {
             return;
         }
         rotAnim = ValueAnimator.ofFloat(iconRotation, target);
-        rotAnim.setDuration(200);
+        rotAnim.setDuration(150);
         rotAnim.setInterpolator(FAST_OUT_SLOW_IN);
         rotAnim.addUpdateListener(a -> {
             iconRotation = (float) a.getAnimatedValue();
@@ -150,14 +162,13 @@ final class NavButton extends View {
     }
 
     private void buildBackTrianglePath() {
-        // Pixel solid rounded left-pointing equilateral triangle (~17.5dp tall, ~15.2dp wide).
-        // Visually centered around (0, 0) by offsetting slightly right so centroid sits at origin.
+        // Exact equilateral left-pointing triangle centered at its geometric centroid (0, 0),
+        // so rotating +30° maps it directly onto a centered downward ▼ with zero wobble.
         float h = dp(17.5f);
-        float w = dp(15.2f);
+        float w = h * 0.8660254f; // sqrt(3)/2
         float r = dp(2.0f);
-        // Vertices: left tip (x0, 0), top-right (x1, -h/2), bottom-right (x1, +h/2)
-        float x0 = -w * 0.56f;
-        float x1 = w * 0.44f;
+        float x0 = -w * (2f / 3f);
+        float x1 = w * (1f / 3f);
         float yTop = -h * 0.5f;
         float yBot = h * 0.5f;
 
@@ -301,6 +312,12 @@ final class NavButton extends View {
     protected void onDraw(Canvas c) {
         float cx = getWidth() * 0.5f;
         float cy = getHeight() * 0.5f;
+
+        // 0. Tiny circular cover directly behind ▼ while IME is open (hides ColorOS's 35x36px ▽
+        // without painting a full-height rectangle that cuts across animations).
+        if (kind == Kind.BACK && Color.alpha(imeCoverColor) > 0) {
+            c.drawCircle(cx, cy, dp(11.5f), coverPaint);
+        }
 
         // 1. Pixel wide-oval KeyButtonRipple
         if (rippleAlpha > 0.005f && rippleRadiusFrac > 0.01f) {

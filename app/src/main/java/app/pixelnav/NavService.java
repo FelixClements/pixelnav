@@ -42,6 +42,7 @@ public class NavService extends AccessibilityService {
     private volatile boolean recentsFromHome;
     private volatile long lastRecentsOpenMs;
     private volatile long lastVisualChangeMs;
+    private volatile long suppressImeUntilMs;
     private volatile boolean appliedHintForVisual;
     private boolean screenOn = true;
     /** Learned per-(package, nightMode) light/dark icon tint for 0ms instant switching on app changes. */
@@ -194,9 +195,9 @@ public class NavService extends AccessibilityService {
                     applyCachedTintFor(visualPackage);
                 }
                 if (imeVisible && navBar != null && sampler != null) {
-                    // Sample the keyboard's exact nav bar background RGB right after it finishes sliding in,
-                    // so our cover seamlessly hides ColorOS's forced-visible ▽ icon on any keyboard theme.
-                    main.postDelayed(() -> {
+                    // Sample the keyboard's exact nav bar background RGB right away (20ms fastcap)
+                    // and once more at 120ms after slide-in completes.
+                    Runnable sampleIme = () -> {
                         if (navBar != null && navBar.isImeVisible() && sampler != null) {
                             sampler.sampleBarColor(navBar.getScreenRect(), (rgb, lum) -> {
                                 if (navBar != null && navBar.isImeVisible()) {
@@ -209,7 +210,9 @@ public class NavService extends AccessibilityService {
                                 }
                             });
                         }
-                    }, 160);
+                    };
+                    sampleIme.run();
+                    main.postDelayed(sampleIme, 120);
                 }
                 if (sampler != null && screenOn) {
                     if (navVisible && isEnabled(NavService.this) && !isLocked()) {
@@ -292,6 +295,11 @@ public class NavService extends AccessibilityService {
     void performBack() {
         Log.d(Shell.TAG, "tap BACK");
         appliedHintForVisual = false;
+        if (navBar != null && navBar.isImeVisible()) {
+            suppressImeUntilMs = SystemClock.uptimeMillis() + 350;
+            navBar.clearImeCoverNow();
+            navBar.setImeVisible(false);
+        }
         boolean ok = performGlobalAction(GLOBAL_ACTION_BACK);
         if (!ok) {
             Log.w(Shell.TAG, "GLOBAL_ACTION_BACK returned false");
@@ -303,6 +311,15 @@ public class NavService extends AccessibilityService {
 
     void performHome() {
         Log.d(Shell.TAG, "tap HOME");
+        if (navBar != null) {
+            if (navBar.isImeVisible()) {
+                suppressImeUntilMs = SystemClock.uptimeMillis() + 400;
+            }
+            navBar.clearImeCoverNow();
+            if (navBar.isImeVisible()) {
+                navBar.setImeVisible(false);
+            }
+        }
         Shell.closeSystemDialogs("homekey");
         boolean ok = performGlobalAction(GLOBAL_ACTION_HOME);
         if (!ok) {
@@ -327,6 +344,15 @@ public class NavService extends AccessibilityService {
         boolean recentsOpen = Sys.PIXEL_RECENTS_PKG.equals(foregroundPackage)
                 || (now - lastRecentsOpenMs < 550 && lastRecentsOpenMs > 0);
         Log.d(Shell.TAG, "tap RECENTS (open=" + recentsOpen + ", fg=" + foregroundPackage + ")");
+        if (navBar != null) {
+            if (navBar.isImeVisible()) {
+                suppressImeUntilMs = SystemClock.uptimeMillis() + 400;
+            }
+            navBar.clearImeCoverNow();
+            if (navBar.isImeVisible()) {
+                navBar.setImeVisible(false);
+            }
+        }
         Shell.closeSystemDialogs("recentapps");
 
         if (recentsOpen) {
@@ -521,19 +547,33 @@ public class NavService extends AccessibilityService {
             List<AccessibilityWindowInfo> wins = getWindows();
             boolean ime = false;
             for (AccessibilityWindowInfo w : wins) {
-                if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                int t = w.getType();
+                if (t == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                     ime = true;
                     break;
                 }
+                // SystemUI's back-only "Navigation bar" window appears the instant ColorOS unhides
+                // its hollow ▽ for the keyboard, slightly before TYPE_INPUT_METHOD finishes attaching.
+                if (t == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                    CharSequence title = w.getTitle();
+                    if (title != null && "Navigation bar".contentEquals(title)) {
+                        ime = true;
+                        break;
+                    }
+                }
             }
-            navBar.setImeVisible(ime);
-
             android.view.WindowManager wm = getSystemService(android.view.WindowManager.class);
             if (wm != null) {
-                boolean wmNav = wm.getCurrentWindowMetrics().getWindowInsets()
-                        .isVisible(android.view.WindowInsets.Type.navigationBars());
-                navBar.setNavSystemVisible(wmNav);
+                android.view.WindowInsets wi = wm.getCurrentWindowMetrics().getWindowInsets();
+                if (wi.isVisible(android.view.WindowInsets.Type.ime())) {
+                    ime = true;
+                }
+                navBar.setNavSystemVisible(wi.isVisible(android.view.WindowInsets.Type.navigationBars()));
             }
+            if (ime && SystemClock.uptimeMillis() < suppressImeUntilMs) {
+                ime = false;
+            }
+            navBar.setImeVisible(ime);
         } catch (Throwable ignored) {
         }
     }

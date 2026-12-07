@@ -73,6 +73,8 @@ final class NavBar {
     private float darkIntensity;
     private ValueAnimator darkAnim;
     private int imeCoverColor = android.graphics.Color.TRANSPARENT;
+    private int lastKnownImeLightRgb = 0xFFEEF1F6;
+    private int lastKnownImeDarkRgb = 0xFF1C1B1F;
 
     NavBar(Context ctx, Callbacks cb) {
         this.ctx = ctx;
@@ -132,21 +134,38 @@ final class NavBar {
             if (!visible) {
                 setImeCoverColor(android.graphics.Color.TRANSPARENT);
             } else if (imeCoverColor == android.graphics.Color.TRANSPARENT) {
-                // Immediate best-guess cover until exact RGB sample completes ~120ms later
-                // (hides ColorOS's forced-visible hollow ▽ while IME is open).
-                setImeCoverColor(darkIcons ? 0xFFF2F3F5 : 0xFF1C1B1F);
+                boolean night = (ctx.getResources().getConfiguration().uiMode
+                        & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+                setImeCoverColor(night ? lastKnownImeDarkRgb : lastKnownImeLightRgb);
             }
             updateImeUi(true);
             cb.onInsetsStateChanged(navSystemVisible, imeVisible);
         }
     }
 
+    /** Immediately clears the IME cover when leaving via Home/Recents so nothing floats over the transition. */
+    void clearImeCoverNow() {
+        if (backBtn != null) {
+            imeCoverColor = android.graphics.Color.TRANSPARENT;
+            backBtn.setImeCoverColor(android.graphics.Color.TRANSPARENT);
+        }
+    }
+
     void setImeCoverColor(int color) {
         imeCoverColor = color;
+        if (color != android.graphics.Color.TRANSPARENT) {
+            boolean night = (ctx.getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            if (night) {
+                lastKnownImeDarkRgb = color;
+            } else {
+                lastKnownImeLightRgb = color;
+            }
+        }
         if (backBtn != null) {
-            // Only cover the Back slot (where ColorOS forces its hollow ▽ visible while IME is open),
-            // keeping the rest of the bar transparent so live RGB/luma sampling always sees real pixels.
-            backBtn.setBackgroundColor(imeVisible ? imeCoverColor : android.graphics.Color.TRANSPARENT);
+            backBtn.setImeCoverColor(imeVisible ? imeCoverColor : android.graphics.Color.TRANSPARENT);
         }
     }
 
@@ -417,11 +436,12 @@ final class NavBar {
     }
 
     private void layoutHorizontal(int w, int h) {
-        // Pixel 3-button layout: Back at ~24%, Home at 50%, Recents at ~76%, IME switcher at far right.
-        int btnW = Math.round(w * 0.25f);
-        int backCx = Math.round(w * 0.24f);
-        int homeCx = Math.round(w * 0.50f);
-        int recentsCx = Math.round(w * 0.76f);
+        // Align Back/Home/Recents symmetrically at 27.2% / 50.0% / 72.8% (matching ColorOS's exact
+        // 294 / 540 / 785 px slot centers so our solid ▼ sits dead center over ColorOS's hollow ▽).
+        int btnW = Math.round(w * 0.22f);
+        int backCx = Math.round(w * 0.272f);
+        int homeCx = Math.round(w * 0.500f);
+        int recentsCx = Math.round(w * 0.728f);
 
         place(backBtn, backCx - btnW / 2, 0, btnW, h);
         place(homeBtn, homeCx - btnW / 2, 0, btnW, h);
