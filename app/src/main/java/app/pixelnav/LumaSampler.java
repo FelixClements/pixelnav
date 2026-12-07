@@ -58,9 +58,11 @@ final class LumaSampler {
             if (code == SamplingService.CB_ON_LUMA) {
                 data.enforceInterface(SamplingService.DESC);
                 float luma = data.readFloat();
+                boolean fastCap = data.dataAvail() >= 4 && data.readInt() == 1;
+                String src = fastCap ? "fastcap" : "surfaceflinger";
                 lastLuma = luma;
-                activeSource = "surfaceflinger";
-                main.post(() -> listener.onLuma(luma, "surfaceflinger"));
+                activeSource = src;
+                main.post(() -> listener.onLuma(luma, src));
                 return true;
             }
             return false;
@@ -172,17 +174,32 @@ final class LumaSampler {
         }
     }
 
-    /** Called on window/state changes so the fallback path stays responsive if live sampling isn't active. */
+    /**
+     * Triggers an immediate ~20ms tiny-crop captureDisplay burst in SamplingService on any window
+     * switch, OS overlay, or nav button tap — or falls back to takeScreenshot if remote isn't active.
+     */
     void onScreenMayHaveChanged() {
         if (!started) {
             return;
         }
-        if (!liveActive) {
-            if (remote == null && Shell.ready()) {
-                bindRemote();
-            }
-            triggerFallbackSample();
+        IBinder r = remote;
+        if (liveActive && r != null) {
+            bg.execute(() -> {
+                Parcel data = Parcel.obtain();
+                try {
+                    data.writeInterfaceToken(SamplingService.DESC);
+                    r.transact(SamplingService.TX_BURST, data, null, IBinder.FLAG_ONEWAY);
+                } catch (Throwable ignored) {
+                } finally {
+                    data.recycle();
+                }
+            });
+            return;
         }
+        if (r == null && Shell.ready()) {
+            bindRemote();
+        }
+        triggerFallbackSample();
     }
 
     void stop() {
@@ -352,11 +369,42 @@ final class LumaSampler {
     /**
      * One-shot exact RGB sample of the nav bar background strip (used when the keyboard is open
      * so we can seamlessly cover ColorOS's forced-visible ▽ button with the keyboard's exact bar colour).
+     * Uses fast ~20ms captureDisplay via SamplingService when connected, falling back to takeScreenshot.
      */
     void sampleBarColor(Rect area, ColorCallback cb) {
         if (area == null || area.isEmpty()) {
             return;
         }
+        IBinder r = remote;
+        if (liveActive && r != null) {
+            bg.execute(() -> {
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeInterfaceToken(SamplingService.DESC);
+                    r.transact(SamplingService.TX_SAMPLE_RGB, data, reply, 0);
+                    reply.readException();
+                    int rgb = reply.readInt();
+                    if (rgb != 0) {
+                        float lum = (0.2126f * Color.red(rgb) + 0.7152f * Color.green(rgb)
+                                + 0.0722f * Color.blue(rgb)) / 255f;
+                        main.post(() -> cb.onColor(rgb, lum));
+                        return;
+                    }
+                } catch (Throwable t) {
+                    Log.d(Shell.TAG, "fast sampleBarColor failed, using screenshot", t);
+                } finally {
+                    data.recycle();
+                    reply.recycle();
+                }
+                sampleBarColorViaScreenshot(area, cb);
+            });
+            return;
+        }
+        sampleBarColorViaScreenshot(area, cb);
+    }
+
+    private void sampleBarColorViaScreenshot(Rect area, ColorCallback cb) {
         Rect copy = new Rect(area);
         try {
             svc.takeScreenshot(Display.DEFAULT_DISPLAY, bg, new AccessibilityService.TakeScreenshotCallback() {

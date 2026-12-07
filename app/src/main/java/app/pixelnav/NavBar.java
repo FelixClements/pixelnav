@@ -210,7 +210,7 @@ final class NavBar {
             darkAnim.cancel();
         }
         darkAnim = ValueAnimator.ofFloat(darkIntensity, target);
-        darkAnim.setDuration(55);
+        darkAnim.setDuration(35);
         darkAnim.setInterpolator(FAST_OUT_SLOW_IN);
         darkAnim.addUpdateListener(a -> {
             darkIntensity = (float) a.getAnimatedValue();

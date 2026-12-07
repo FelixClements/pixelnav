@@ -1,6 +1,9 @@
 package app.pixelnav;
 
+import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
@@ -9,26 +12,50 @@ import android.util.Log;
 import android.view.CompositionSamplingListener;
 import android.view.SurfaceControl;
 
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 /**
- * Runs as the shell uid inside a Shizuku UserService so it can register a SurfaceFlinger
- * CompositionSamplingListener (the same zero-copy GPU median-luma API SystemUI uses) on the
- * nav bar region. Uses our overlay's SurfaceControl as stopLayer so our own ripples and icon
- * animations never delay or reset SurfaceFlinger's sampling timer.
+ * Runs as the shell uid inside a Shizuku UserService.
+ *
+ * Combines two complementary samplers:
+ * 1. Passive (0% idle CPU): SurfaceFlinger's CompositionSamplingListener with our overlay's
+ *    SurfaceControl as stopLayer, catching gradual/in-app changes without being blocked by ripples.
+ * 2. Active burst (~20ms per sample): IWindowManager.captureDisplay cropped to just the nav bar
+ *    strip at 0.05x scale (54x6 px), triggered on app switches, OS overlays (PixelShade, dialogs,
+ *    Recents, IME), and nav taps — bypassing RegionSamplingThread's 200ms settle debounce.
  */
 public final class SamplingService extends Binder {
     static final String DESC = "app.pixelnav.ISamplingService";
     static final int TX_SET_REGION = FIRST_CALL_TRANSACTION;
     static final int TX_STOP = FIRST_CALL_TRANSACTION + 1;
+    static final int TX_BURST = FIRST_CALL_TRANSACTION + 2;
+    static final int TX_SAMPLE_RGB = FIRST_CALL_TRANSACTION + 3;
     static final int CB_ON_LUMA = FIRST_CALL_TRANSACTION;
     private static final int TRANSACTION_DESTROY = 16777115;
+
+    private final ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
 
     private CompositionSamplingListener listener;
     private SurfaceControl currentStopLayer;
     private IBinder clientCallback;
     private DeathRecipient deathRecipient;
+    private Rect currentArea = new Rect();
     private float lastSent = -1f;
+
+    // Cached reflection handles for ~20ms tiny-crop captureDisplay
+    private Object windowManager;
+    private Method captureDisplayMethod;
+    private Method createSyncListenerMethod;
+    private Class<?> captureArgsBuilderClass;
+    private Object cachedCaptureArgs;
+    private final ScheduledFuture<?>[] burstFutures = new ScheduledFuture<?>[6];
 
     public SamplingService() {
         try {
@@ -36,12 +63,35 @@ public final class SamplingService extends Binder {
         } catch (Throwable t) {
             Log.w(Shell.TAG, "SamplingService hiddenApiBypass", t);
         }
+        initCaptureHandles();
+    }
+
+    private void initCaptureHandles() {
+        try {
+            IBinder wmBinder = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            windowManager = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+            for (Method m : windowManager.getClass().getMethods()) {
+                if (m.getName().equals("captureDisplay") && m.getParameterCount() == 3) {
+                    captureDisplayMethod = m;
+                    break;
+                }
+            }
+            Class<?> sc = Class.forName("android.window.ScreenCapture");
+            createSyncListenerMethod = sc.getMethod("createSyncCaptureListener");
+            captureArgsBuilderClass = Class.forName("android.window.ScreenCapture$CaptureArgs$Builder");
+        } catch (Throwable t) {
+            Log.w(Shell.TAG, "captureDisplay init failed (passive sampling only)", t);
+            captureDisplayMethod = null;
+        }
     }
 
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
         if (code == TRANSACTION_DESTROY) {
             stopLocked();
+            sched.shutdownNow();
             System.exit(0);
             return true;
         }
@@ -67,6 +117,20 @@ public final class SamplingService extends Binder {
             }
             return true;
         }
+        if (code == TX_BURST) {
+            data.enforceInterface(DESC);
+            scheduleBurstLocked();
+            return true;
+        }
+        if (code == TX_SAMPLE_RGB) {
+            data.enforceInterface(DESC);
+            int rgb = captureMedianRgb();
+            if (reply != null) {
+                reply.writeNoException();
+                reply.writeInt(rgb);
+            }
+            return true;
+        }
         if (code == TX_STOP) {
             data.enforceInterface(DESC);
             stopLocked();
@@ -88,6 +152,8 @@ public final class SamplingService extends Binder {
         }
         try {
             clientCallback = cb;
+            currentArea = new Rect(area);
+            rebuildCaptureArgs(area);
             deathRecipient = () -> {
                 stopLocked();
                 System.exit(0);
@@ -97,7 +163,7 @@ public final class SamplingService extends Binder {
             listener = new CompositionSamplingListener(Runnable::run) {
                 @Override
                 public void onSampleCollected(float medianLuma) {
-                    dispatchLuma(medianLuma);
+                    dispatchLuma(medianLuma, false);
                 }
             };
             SurfaceControl validStop = (stopLayer != null && stopLayer.isValid()) ? stopLayer : null;
@@ -117,7 +183,9 @@ public final class SamplingService extends Binder {
             if (!usedStop) {
                 CompositionSamplingListener.register(listener, 0, null, area);
             }
-            Log.i(Shell.TAG, "CompositionSamplingListener registered for " + area + " stopLayer=" + usedStop);
+            Log.i(Shell.TAG, "CompositionSamplingListener registered for " + area
+                    + " stopLayer=" + usedStop + " fastCap=" + (cachedCaptureArgs != null));
+            scheduleBurstLocked();
             return true;
         } catch (Throwable t) {
             Log.w(Shell.TAG, "CompositionSamplingListener register failed", t);
@@ -126,7 +194,135 @@ public final class SamplingService extends Binder {
         }
     }
 
-    private void dispatchLuma(float medianLuma) {
+    private void rebuildCaptureArgs(Rect area) {
+        if (captureDisplayMethod == null || captureArgsBuilderClass == null || area.isEmpty()) {
+            cachedCaptureArgs = null;
+            return;
+        }
+        try {
+            Object b = captureArgsBuilderClass.getConstructor().newInstance();
+            captureArgsBuilderClass.getMethod("setSourceCrop", Rect.class).invoke(b, area);
+            captureArgsBuilderClass.getMethod("setFrameScale", float.class).invoke(b, 0.05f);
+            cachedCaptureArgs = captureArgsBuilderClass.getMethod("build").invoke(b);
+        } catch (Throwable t) {
+            Log.w(Shell.TAG, "rebuildCaptureArgs failed", t);
+            cachedCaptureArgs = null;
+        }
+    }
+
+    /**
+     * Schedules a short burst of tiny 54x6 captureDisplay probes (0ms, 45ms, 105ms, 185ms, 300ms)
+     * so rapid app switches and OS overlays update tint within ~20-50ms instead of waiting for
+     * RegionSamplingThread's 200ms settle debounce. Cancels any prior overlapping burst.
+     */
+    private synchronized void scheduleBurstLocked() {
+        cancelBurstLocked();
+        if (cachedCaptureArgs == null || clientCallback == null) {
+            return;
+        }
+        long[] delaysMs = {0L, 40L, 95L, 160L, 235L, 320L};
+        for (int i = 0; i < delaysMs.length; i++) {
+            burstFutures[i] = sched.schedule(this::runFastCapture, delaysMs[i], TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private synchronized void cancelBurstLocked() {
+        for (int i = 0; i < burstFutures.length; i++) {
+            if (burstFutures[i] != null) {
+                burstFutures[i].cancel(false);
+                burstFutures[i] = null;
+            }
+        }
+    }
+
+    private void runFastCapture() {
+        float luma = captureMedianLuma();
+        if (luma >= 0f) {
+            dispatchLuma(luma, true);
+        }
+    }
+
+    private float captureMedianLuma() {
+        int rgb = captureMedianRgb();
+        if (rgb == 0) {
+            return -1f;
+        }
+        return (0.2126f * Color.red(rgb) + 0.7152f * Color.green(rgb) + 0.0722f * Color.blue(rgb)) / 255f;
+    }
+
+    /** Captures a ~54x6 crop of the nav bar strip in ~18-22ms and returns opaque median RGB (or 0 on failure). */
+    private int captureMedianRgb() {
+        Object args;
+        synchronized (this) {
+            args = cachedCaptureArgs;
+        }
+        if (args == null || captureDisplayMethod == null || createSyncListenerMethod == null) {
+            return 0;
+        }
+        HardwareBuffer hb = null;
+        Bitmap hw = null;
+        Bitmap sw = null;
+        try {
+            Object syncListener = createSyncListenerMethod.invoke(null);
+            captureDisplayMethod.invoke(windowManager, 0, args, syncListener);
+            Object buf = syncListener.getClass().getMethod("getBuffer").invoke(syncListener);
+            if (buf == null) {
+                return 0;
+            }
+            hb = (HardwareBuffer) buf.getClass().getMethod("getHardwareBuffer").invoke(buf);
+            hw = (Bitmap) buf.getClass().getMethod("asBitmap").invoke(buf);
+            if (hw == null) {
+                return 0;
+            }
+            sw = hw.copy(Bitmap.Config.ARGB_8888, false);
+            if (sw == null) {
+                return 0;
+            }
+            int w = sw.getWidth();
+            int h = sw.getHeight();
+            if (w <= 0 || h <= 0) {
+                return 0;
+            }
+            // Sample background pixels away from the Back slot (and near the outer edge) so
+            // even with our icons or IME cover on screen, we always read pure background pixels.
+            boolean vertical = h > w;
+            float[] fracs = {0.05f, 0.40f, 0.58f, 0.65f, 0.86f, 0.94f};
+            int[] rs = new int[fracs.length];
+            int[] gs = new int[fracs.length];
+            int[] bs = new int[fracs.length];
+            for (int i = 0; i < fracs.length; i++) {
+                int x = vertical ? Math.min(w - 1, Math.max(0, w - 1)) : Math.min(w - 1, Math.round((w - 1) * fracs[i]));
+                int y = vertical ? Math.min(h - 1, Math.round((h - 1) * fracs[i])) : Math.min(h - 1, Math.max(0, h - 1));
+                int px = sw.getPixel(x, y);
+                rs[i] = Color.red(px);
+                gs[i] = Color.green(px);
+                bs[i] = Color.blue(px);
+            }
+            Arrays.sort(rs);
+            Arrays.sort(gs);
+            Arrays.sort(bs);
+            int mid = fracs.length / 2;
+            return Color.rgb(rs[mid], gs[mid], bs[mid]);
+        } catch (Throwable t) {
+            Log.d(Shell.TAG, "captureMedianRgb failed: " + t.getMessage());
+            return 0;
+        } finally {
+            if (sw != null) {
+                sw.recycle();
+            }
+            if (hw != null) {
+                hw.recycle();
+            }
+            if (hb != null) {
+                try {
+                    hb.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void dispatchLuma(float medianLuma, boolean isFastCap) {
         IBinder cb;
         synchronized (this) {
             if (Math.abs(medianLuma - lastSent) < 0.02f) {
@@ -142,6 +338,7 @@ public final class SamplingService extends Binder {
         try {
             p.writeInterfaceToken(DESC);
             p.writeFloat(medianLuma);
+            p.writeInt(isFastCap ? 1 : 0);
             cb.transact(CB_ON_LUMA, p, null, IBinder.FLAG_ONEWAY);
         } catch (Throwable t) {
             stopLocked();
@@ -151,6 +348,7 @@ public final class SamplingService extends Binder {
     }
 
     private synchronized void stopLocked() {
+        cancelBurstLocked();
         if (listener != null) {
             try {
                 CompositionSamplingListener.unregister(listener);
@@ -177,5 +375,6 @@ public final class SamplingService extends Binder {
         }
         clientCallback = null;
         deathRecipient = null;
+        cachedCaptureArgs = null;
     }
 }

@@ -115,14 +115,18 @@ public class NavService extends AccessibilityService {
                 return;
             }
             long sinceChange = SystemClock.uptimeMillis() - lastVisualChangeMs;
-            // If we just applied an instant cached tint for the new app, ignore late samples from
-            // the outgoing app during the first ~140ms of the transition so icons don't bounce.
-            if (appliedHintForVisual && sinceChange < 140) {
+            // When we already applied a known cached tint for the destination app, ignore samples
+            // during the 0.5x window transition (~160ms) so the outgoing app doesn't bounce the tint.
+            // For uncached apps / OS overlays / Back taps (appliedHintForVisual == false), apply immediately!
+            if (appliedHintForVisual && sinceChange < 160) {
                 return;
             }
+            boolean prevDark = navBar.isDarkIcons();
             navBar.onLuma(luma);
-            // Commit the settled light/dark tint to cache (debounced so fast SurfaceFlinger samples
-            // at <180ms still get remembered once the transition settles).
+            if (navBar.isDarkIcons() != prevDark) {
+                Log.d(Shell.TAG, "tint changed via " + source + " (sinceChange=" + sinceChange + "ms)");
+            }
+            // Commit the settled light/dark tint to cache (debounced so fast samples still get remembered).
             main.removeCallbacks(commitCacheRunnable);
             main.postDelayed(commitCacheRunnable, sinceChange >= 180 ? 0 : 220);
         });
@@ -265,15 +269,18 @@ public class NavService extends AccessibilityService {
 
     void performBack() {
         Log.d(Shell.TAG, "tap BACK");
+        appliedHintForVisual = false;
         boolean ok = performGlobalAction(GLOBAL_ACTION_BACK);
         if (!ok) {
             Log.w(Shell.TAG, "GLOBAL_ACTION_BACK returned false");
+        }
+        if (sampler != null) {
+            sampler.onScreenMayHaveChanged();
         }
     }
 
     void performHome() {
         Log.d(Shell.TAG, "tap HOME");
-        applyCachedTintFor(homePackage);
         Shell.closeSystemDialogs("homekey");
         boolean ok = performGlobalAction(GLOBAL_ACTION_HOME);
         if (!ok) {
@@ -282,6 +289,9 @@ public class NavService extends AccessibilityService {
                     .addCategory(Intent.CATEGORY_HOME)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(home);
+        }
+        if (sampler != null) {
+            sampler.onScreenMayHaveChanged();
         }
     }
 
@@ -301,6 +311,9 @@ public class NavService extends AccessibilityService {
             lastRecentsOpenMs = 0;
             boolean fromHome = recentsFromHome;
             Shell.background(() -> Sys.quickSwitch(NavService.this, fromHome));
+            if (sampler != null) {
+                sampler.onScreenMayHaveChanged();
+            }
             return;
         }
 
@@ -311,6 +324,9 @@ public class NavService extends AccessibilityService {
         recentsFromHome = fromHome;
         lastRecentsOpenMs = now;
         Shell.background(() -> Sys.openPixelRecents(NavService.this, fromHome));
+        if (sampler != null) {
+            sampler.onScreenMayHaveChanged();
+        }
     }
 
     String statusSummary() {
@@ -375,7 +391,7 @@ public class NavService extends AccessibilityService {
                         && !p.equals("moe.shizuku.privileged.api")) {
                     foregroundPackage = p;
                 }
-                if (!p.equals("com.android.systemui") && !p.equals("app.pixelvolume")) {
+                if (!p.equals("app.pixelvolume")) {
                     onVisualPackageChanged(p, null);
                 }
             }
@@ -387,6 +403,11 @@ public class NavService extends AccessibilityService {
                 sampler.onScreenMayHaveChanged();
             }
         } else if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            // Overlays (PixelShade, PixelPower, dialogs) change windows without TYPE_WINDOW_STATE_CHANGED;
+            // allow fastcap to update immediately if no recent app-switch hint is in flight.
+            if (SystemClock.uptimeMillis() - lastVisualChangeMs >= 160) {
+                appliedHintForVisual = false;
+            }
             inspectWindows();
             if (sampler != null) {
                 sampler.onScreenMayHaveChanged();
