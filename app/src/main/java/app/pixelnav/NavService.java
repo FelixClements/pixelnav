@@ -43,6 +43,7 @@ public class NavService extends AccessibilityService {
     private volatile long suppressImeUntilMs;
     private volatile long homeHintUntilMs;
     private boolean screenOn = true;
+    private boolean lastLocked;
     private Boolean homeDarkIcons;
     private final Runnable learnHomeRunnable = () -> {
         if (navBar != null && !navBar.isImeVisible()
@@ -256,6 +257,7 @@ public class NavService extends AccessibilityService {
     void applyState() {
         boolean on = isEnabled(this);
         boolean locked = isLocked();
+        lastLocked = locked;
         SharedPreferences p = prefs(this);
         boolean longPressHome = p.getBoolean("long_press_home", true);
         boolean haptics = p.getBoolean("haptics", true);
@@ -265,11 +267,12 @@ public class NavService extends AccessibilityService {
             navBar.setOptions(on, locked, longPressHome, haptics, imeSwitcher);
         }
 
-        boolean wantHideSystem = on && !locked;
-        Shell.background(() -> Shell.hideSystemNavButtons(wantHideSystem));
+        // Keep ColorOS's own 3-button icons suppressed continuously while enabled (even across
+        // lock/unlock) so SystemUI dropping its keyguard disable record on unlock never flashes them.
+        Shell.background(() -> Shell.hideSystemNavButtons(on));
 
         if (sampler != null) {
-            if (wantHideSystem && screenOn && navBar != null && navBar.isBarShowing()) {
+            if (on && !locked && screenOn && navBar != null && navBar.isBarShowing()) {
                 sampler.setStopLayer(navBar.getSurfaceControl());
                 sampler.start(navBar.getScreenRect());
             } else {
@@ -353,10 +356,8 @@ public class NavService extends AccessibilityService {
             return;
         }
 
-        // PixelRecents is an instant cut to a dark scrim; switch to white icons immediately.
-        if (navBar != null) {
-            navBar.setDarkIconsHint(false);
-        }
+        // Let fastcap adapt once PixelRecents actually draws its dark scrim rather than snapping
+        // to white early while the outgoing light app is still visible (which causes a double flicker).
         refreshHomePackage();
         boolean fromHome = !homePackage.isEmpty() && homePackage.equals(foregroundPackage);
         recentsFromHome = fromHome;
@@ -449,7 +450,10 @@ public class NavService extends AccessibilityService {
                 sampler.onScreenMayHaveChanged();
             }
         } else if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            scheduleInspectWindows();
+            if (navBar != null) {
+                applyLockCheck();
+                scheduleInspectWindows();
+            }
             if (sampler != null) {
                 sampler.onScreenMayHaveChanged();
             }
@@ -471,8 +475,8 @@ public class NavService extends AccessibilityService {
 
     private void applyLockCheck() {
         boolean locked = isLocked();
-        boolean shouldHide = isEnabled(this) && !locked;
-        if (shouldHide != Shell.isNavButtonsHidden()) {
+        boolean shouldHide = isEnabled(this);
+        if (locked != lastLocked || shouldHide != Shell.isNavButtonsHidden()) {
             applyState();
         }
     }

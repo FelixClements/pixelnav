@@ -247,10 +247,12 @@ final class LumaSampler {
             return;
         }
         try {
+            boolean debuggable = (svc.getApplicationInfo().flags
+                    & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
             serviceArgs = new Shizuku.UserServiceArgs(new ComponentName(svc, SamplingService.class))
                     .daemon(false)
                     .processNameSuffix("sampler")
-                    .debuggable(true)
+                    .debuggable(debuggable)
                     .version(1);
             Shizuku.bindUserService(serviceArgs, conn);
         } catch (Throwable t) {
